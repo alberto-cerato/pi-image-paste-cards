@@ -290,6 +290,10 @@ for (const inTmux of [false, true]) {
       : `\x1b]5522;type=read:mime=${encoded("image/png")}\x07`;
     const h = await harness();
     try {
+      if (inTmux) {
+        const [probe] = h.writes.splice(1, 1);
+        assert.match(probe, /^\x1bPtmux;\x1b\x1b_Ga=q,i=\d+,e=T,U=1\x1b\x1b\\\x1b\\$/);
+      }
       h.terminal.stop();
       h.terminal.setupStdinBuffer();
       process.stdin.on("data", h.terminal.stdinDataHandler);

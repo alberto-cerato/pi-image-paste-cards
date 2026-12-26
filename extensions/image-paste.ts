@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getKeybindings, getNativeClipboard, matchesKey, type Component, type TUI } from "@earendil-works/pi-tui";
+import { getCapabilities, getKeybindings, getNativeClipboard, matchesKey, type Component, type TUI } from "@earendil-works/pi-tui";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -8,6 +8,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EnhancedPaste, Osc5522Input, PASTE_START, PASTE_END, type ImageBytes } from "../lib/core.ts";
+import { KittyThumbnails, tmuxPassthrough } from "../lib/kitty.ts";
 import { t } from "../lib/messages.ts";
 import {
   AttachmentBand,
@@ -146,7 +147,7 @@ function installEnhancedPaste(tui: TUI, callbacks: Omit<ConstructorParameters<ty
   const inTmux = !!process.env.TMUX;
   // tmux doesn't recognize mode 5522 or its OSC requests; let the outer terminal handle them.
   const write = (data: string) => {
-    terminal.write(inTmux ? `\x1bPtmux;${data.replaceAll("\x1b", "\x1b\x1b")}\x1b\\` : data);
+    terminal.write(inTmux ? tmuxPassthrough(data) : data);
   };
   const enhanced = new EnhancedPaste({ ...callbacks, write });
   const originalSetup = terminal.setupStdinBuffer;
@@ -193,6 +194,7 @@ export default function imagePaste(pi: ExtensionAPI) {
 
   let context: ExtensionContext | undefined;
   let tui: CapturedTUI | undefined;
+  let kitty: KittyThumbnails | undefined;
   let band: AttachmentBand | undefined;
   let decoratedEditor: object | undefined;
   let cleanupDecoration: (() => void) | undefined;
@@ -354,7 +356,7 @@ export default function imagePaste(pi: ExtensionAPI) {
       const asset = assetForSentImage(key);
       if (asset) attachments.push({ id: index + 1, key, mimeType: asset.content.mimeType, dimensions: asset.dimensions });
     }
-    return attachments.length ? new AttachmentBand(() => attachments, assetForSentImage, theme, undefined, redraw) : undefined;
+    return attachments.length ? new AttachmentBand(() => attachments, assetForSentImage, theme, undefined, redraw, () => kitty) : undefined;
   });
 
   pi.on("message_end", (event) => {
@@ -407,6 +409,7 @@ export default function imagePaste(pi: ExtensionAPI) {
         `${t.statusResult}: ${diagnostics.result}`,
         `${t.statusKey}: ${diagnostics.lastEvent || t.unrecorded}`,
         `${t.statusTrace}: ${diagnostics.trace ? t.on : t.off}`,
+        `Thumbnail mode: ${kitty?.supported && getCapabilities().trueColor ? "Kitty graphics through tmux" : getCapabilities().images ?? "terminal colors"}`,
       ].join("\n"), "info");
     },
   });
@@ -437,6 +440,7 @@ export default function imagePaste(pi: ExtensionAPI) {
           void saveManifest();
         },
         redraw,
+        () => kitty,
       );
       return band;
     });
@@ -475,7 +479,9 @@ export default function imagePaste(pi: ExtensionAPI) {
       } catch { await unlink(path).catch(() => {}); }
     }
 
+    if (tui && process.env.TMUX) kitty = new KittyThumbnails((data) => tui?.terminal.write(data), redraw);
     cleanupInput = ctx.ui.onTerminalInput((data) => {
+      if (kitty?.handleInput(data)) return { consume: true };
       ensureDecorated();
       if (diagnostics.trace && !data.startsWith(PASTE_START)) {
         // Do not log typed prompts or clipboard payloads. Only describe controls.
@@ -520,6 +526,7 @@ export default function imagePaste(pi: ExtensionAPI) {
       },
       error: (message) => { ctx.ui.notify(message, "warning"); },
     });
+    kitty?.probe();
   });
 
   // Compact chips identify attachments, not a path the model should open.
@@ -567,6 +574,8 @@ export default function imagePaste(pi: ExtensionAPI) {
     epoch++;
     cleanupInput?.();
     cleanupTransport?.();
+    kitty?.close();
+    kitty = undefined;
     cleanupDecoration?.();
     cleanupInput = cleanupTransport = cleanupDecoration = undefined;
     pending = undefined;

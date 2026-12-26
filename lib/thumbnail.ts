@@ -3,43 +3,48 @@ import { execFile } from "node:child_process";
 export const THUMBNAIL_COLUMNS = 10;
 export const THUMBNAIL_ROWS = 3;
 const PIXEL_ROWS = THUMBNAIL_ROWS * 2;
+export const KITTY_WIDTH = THUMBNAIL_COLUMNS * 8;
+export const KITTY_HEIGHT = THUMBNAIL_ROWS * 16;
 const FORMATS: Record<string, string> = {
   "image/png": "png", "image/jpeg": "jpeg", "image/gif": "gif", "image/webp": "webp",
 };
 
-type Job = { data: string; format: string; resolve: (pixels?: Buffer) => void };
+type Job = { data: string; format: string; detailed: boolean; resolve: (pixels?: Buffer) => void };
 const queue: Job[] = [];
 let active = 0;
 
 function startNext(): void {
   // A restored transcript can contain many images. Limit parallel decodes and favor recent cards.
   while (active < 2 && queue.length) {
-    const { data, format, resolve } = queue.pop()!;
+    const { data, format, detailed, resolve } = queue.pop()!;
     active++;
-    void decode(data, format).then(resolve, () => resolve()).finally(() => { active--; startNext(); });
+    void decode(data, format, detailed).then(resolve, () => resolve()).finally(() => { active--; startNext(); });
   }
 }
 
 /** Sample the first frame into a tiny RGB bitmap; never modify the attachment. */
-export function loadThumbnail(data: string, mimeType: string): Promise<Buffer | undefined> {
+export function loadThumbnail(data: string, mimeType: string, detailed = false): Promise<Buffer | undefined> {
   const format = FORMATS[mimeType];
   if (!format) return Promise.resolve(undefined);
   return new Promise((resolve) => {
     if (queue.length >= 32) queue.shift()?.resolve();
-    queue.push({ data, format, resolve });
+    queue.push({ data, format, detailed, resolve });
     startNext();
   });
 }
 
-function decode(data: string, format: string): Promise<Buffer | undefined> {
-  const size = `${THUMBNAIL_COLUMNS}x${PIXEL_ROWS}`;
+function decode(data: string, format: string, detailed: boolean): Promise<Buffer | undefined> {
+  const width = detailed ? KITTY_WIDTH : THUMBNAIL_COLUMNS;
+  const height = detailed ? KITTY_HEIGHT : PIXEL_ROWS;
+  const size = `${width}x${height}`;
+  const byteCount = width * height * 3;
   return new Promise((resolve) => {
     const child = execFile(process.platform === "win32" ? "magick" : "convert", [
       "-limit", "memory", "64MiB", "-limit", "map", "128MiB", "-limit", "disk", "0", "-limit", "thread", "1",
       `${format}:-[0]`, "-thumbnail", size, "-background", "#202020", "-alpha", "remove", "-alpha", "off",
       "-gravity", "center", "-extent", size, "-colorspace", "sRGB", "-depth", "8", "rgb:-",
-    ], { encoding: "buffer", timeout: 2000, killSignal: "SIGKILL", maxBuffer: 4096, windowsHide: true }, (error, pixels) => {
-      resolve(!error && pixels.length === THUMBNAIL_COLUMNS * PIXEL_ROWS * 3 ? pixels : undefined);
+    ], { encoding: "buffer", timeout: 2000, killSignal: "SIGKILL", maxBuffer: Math.max(4096, byteCount), windowsHide: true }, (error, pixels) => {
+      resolve(!error && pixels.length === byteCount ? pixels : undefined);
     });
     child.stdin?.on("error", () => {});
     child.stdin?.end(Buffer.from(data, "base64"));

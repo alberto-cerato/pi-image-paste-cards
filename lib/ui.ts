@@ -14,6 +14,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { pathToFileURL } from "node:url";
 import { t } from "./messages.ts";
+import type { KittyThumbnails } from "./kitty.ts";
 import { loadThumbnail, renderThumbnail, THUMBNAIL_COLUMNS, THUMBNAIL_ROWS } from "./thumbnail.ts";
 
 const PALETTE = [[255, 179, 102], [125, 207, 255], [189, 147, 249], [105, 220, 158], [255, 141, 188], [240, 223, 120]];
@@ -64,6 +65,7 @@ export class PreviewAsset {
   private pixels?: Buffer | null;
   private thumbnailRequested = false;
   private readonly thumbnailListeners = new Set<() => void>();
+  private kittyPreview?: { transport: KittyThumbnails; rows: string[] | null; listeners: Set<() => void> };
 
   constructor(readonly content: ImageContent) {
     this.dimensions = getImageDimensions(content.data, content.mimeType);
@@ -80,6 +82,21 @@ export class PreviewAsset {
       this.cellSize = cellSize;
     }
     return this.image.render(width);
+  }
+
+  renderKitty(transport: KittyThumbnails, onReady: () => void): string[] | undefined {
+    if (this.kittyPreview?.transport !== transport) {
+      const preview = { transport, rows: [] as string[] | null, listeners: new Set([onReady]) };
+      this.kittyPreview = preview;
+      void loadThumbnail(this.content.data, this.content.mimeType, true).catch(() => undefined).then((pixels) => {
+        if (this.kittyPreview !== preview) return;
+        preview.rows = (pixels && transport.upload(pixels)) ?? null;
+        for (const listener of preview.listeners) listener();
+        preview.listeners.clear();
+      });
+    }
+    if (this.kittyPreview.rows?.length === 0) this.kittyPreview.listeners.add(onReady);
+    return this.kittyPreview.rows ?? undefined;
   }
 
   renderCells(onReady: () => void): string[] {
@@ -113,7 +130,7 @@ function border(attachment: Attachment, caption: string, innerWidth: number, bot
     `${bottom ? "╰" : "╭"}${"─".repeat(Math.floor(fill / 2))} \x1b[1m${cut}\x1b[22m ${"─".repeat(Math.ceil(fill / 2))}${bottom ? "╯" : "╮"}`);
 }
 
-function card(attachment: Attachment, asset: PreviewAsset | undefined, theme: Theme, columns: number, onReady: () => void): string[] {
+function card(attachment: Attachment, asset: PreviewAsset | undefined, theme: Theme, columns: number, onReady: () => void, kitty?: KittyThumbnails): string[] {
   const innerWidth = columns - 2;
   const caption = attachment.dimensions
     ? `${attachment.dimensions.widthPx}x${attachment.dimensions.heightPx}` : attachment.mimeType.replace("image/", "").toUpperCase();
@@ -132,7 +149,7 @@ function card(attachment: Attachment, asset: PreviewAsset | undefined, theme: Th
         body[top + n] = `\x1b7${lines[n]}\x1b8${" ".repeat(innerWidth)}`;
       }
     } else {
-      const thumbnail = asset.renderCells(onReady);
+      const thumbnail = (kitty && asset.renderKitty(kitty, onReady)) ?? asset.renderCells(onReady);
       if (thumbnail.length) {
         body.fill(" ".repeat(innerWidth));
         const top = Math.floor((INNER_ROWS - thumbnail.length) / 2);
@@ -160,6 +177,7 @@ export class AttachmentBand implements Component {
     private theme: Theme,
     private remove?: (id: number) => void,
     private requestRender?: () => void,
+    private getKitty?: () => KittyThumbnails | undefined,
   ) {}
 
   private thumbnailReady = () => {
@@ -177,7 +195,9 @@ export class AttachmentBand implements Component {
     if (!attachments.length || width <= 0) { this.displayed = []; this.lines = []; this.signature = ""; return []; }
     const caps = getCapabilities();
     const cell = getCellDimensions();
-    const signature = `${width}:${caps.images}:${caps.trueColor}:${cell.widthPx}:${cell.heightPx}:${attachments.map((a) => `${a.id}:${a.key}`).join("|")}`;
+    const transport = this.getKitty?.();
+    const kitty = transport?.supported && caps.trueColor ? transport : undefined;
+    const signature = `${width}:${caps.images}:${!!kitty}:${caps.trueColor}:${cell.widthPx}:${cell.heightPx}:${attachments.map((a) => `${a.id}:${a.key}`).join("|")}`;
     if (signature === this.signature) return this.lines;
     this.signature = signature;
     if (width < 8) {
@@ -190,7 +210,7 @@ export class AttachmentBand implements Component {
     // cards (including half-block thumbnails) remain a compact horizontal band.
     const count = caps.images ? Math.min(attachments.length, 4) : Math.min(attachments.length, Math.max(1, Math.floor((width + GAP) / (columns + GAP))));
     this.displayed = attachments.slice(0, count);
-    const cards = this.displayed.map((item) => card(item, this.asset(item.key), this.theme, columns, this.thumbnailReady));
+    const cards = this.displayed.map((item) => card(item, this.asset(item.key), this.theme, columns, this.thumbnailReady, kitty));
     if (caps.images) {
       this.lines = cards.flatMap((rows, i) => i ? ["", ...rows] : rows);
     } else {
